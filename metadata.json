@@ -1,0 +1,6 @@
+{
+  "name": "Giám sát Khí thải Autoflame",
+  "description": "Hệ thống giám sát dữ liệu khí thải công nghiệp tích hợp Autoflame Mk8, EGA EVO, DTI, GL.iNet GL-X3000 trên nền tảng Render và Turso.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
