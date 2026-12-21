@@ -34,6 +34,15 @@ import {
   stopWatchdog,
 } from './server/watchdog';
 import { sendWebhookNotification, validateWebhookUrl } from './server/webhook';
+import {
+  buildCollectorScript,
+  buildRouterEnvSnippet,
+  generateIngestApiKey,
+  isValidHostOrIp,
+  verifyEnvKeyTimingSafe,
+  verifyKeyHashTimingSafe,
+  type RouterConfigData,
+} from './server/routerHelpers';
 import { aggregateSeries, computeComplianceStats, formatGasValue } from './src/lib/emissionsMath';
 import type { ConcentrationUnit, TelemetryPoint, UserItem, UserRole } from './src/lib/types';
 
@@ -61,21 +70,75 @@ function getRetentionDays(): number {
   return Number.isFinite(raw) && raw >= 7 ? Math.floor(raw) : 90;
 }
 
-function verifyIngestKey(req: Request, res: Response): boolean {
-  const configuredKey = process.env.INGEST_API_KEY?.trim();
-  if (!configuredKey) {
-    res.status(403).json({ error: 'Chưa cấu hình INGEST_API_KEY trên server.' });
-    return false;
-  }
+async function verifyIngestKey(req: Request, res: Response): Promise<boolean> {
   const auth = req.headers.authorization || '';
   const presented = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
-  const a = Buffer.from(presented);
-  const b = Buffer.from(configuredKey);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-    res.status(401).json({ error: 'INGEST_API_KEY không hợp lệ.' });
+
+  const envKey = process.env.INGEST_API_KEY?.trim() || '';
+  if (envKey && verifyEnvKeyTimingSafe(presented, envKey)) {
+    return true;
+  }
+
+  const db = getDb();
+  const keyRes = await db.execute(
+    `SELECT api_key_hash FROM router_configs WHERE api_key_hash IS NOT NULL AND api_key_hash != ''`
+  );
+  const hasDbKey = keyRes.rows.length > 0;
+  for (const row of keyRes.rows) {
+    const storedHash = String(row.api_key_hash || '');
+    if (verifyKeyHashTimingSafe(presented, storedHash)) {
+      return true;
+    }
+  }
+
+  if (!envKey && !hasDbKey) {
+    res.status(403).json({
+      error: 'Chưa cấu hình INGEST_API_KEY trên server hoặc chưa tạo khóa API trong Công cụ kết nối Router.',
+    });
     return false;
   }
-  return true;
+
+  res.status(401).json({ error: 'INGEST_API_KEY không hợp lệ.' });
+  return false;
+}
+
+function getEffectiveBaseUrl(req: Request): string {
+  const appUrl = process.env.APP_URL?.trim();
+  if (appUrl && /^https?:\/\//i.test(appUrl)) {
+    return appUrl.replace(/\/+$/, '');
+  }
+  const protoHeader = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000').split(',')[0].trim();
+  return `${protoHeader}://${host}`;
+}
+
+function rowToRouterConfig(row: Record<string, unknown>): RouterConfigData & {
+  apiKeyConfigured: boolean;
+  apiKeyPrefix: string;
+  apiKeyUpdatedAt: string | null;
+  updatedAt: string;
+  updatedBy: string;
+} {
+  return {
+    boilerId: String(row.boiler_id),
+    routerModel: String(row.router_model),
+    routerVpnIp: String(row.router_vpn_ip),
+    routerLanIp: String(row.router_lan_ip),
+    dtiIp: String(row.dti_ip),
+    dtiPort: Number(row.dti_port),
+    dtiUnitId: Number(row.dti_unit_id),
+    pollIntervalSec: Number(row.poll_interval_sec),
+    batchSize: Number(row.batch_size),
+    simPrimary: String(row.sim_primary),
+    simBackup: String(row.sim_backup),
+    autoFailover: Number(row.auto_failover) === 1,
+    ingestUrlOverride: String(row.ingest_url_override || ''),
+    apiKeyConfigured: Boolean(String(row.api_key_hash || '').trim()),
+    apiKeyPrefix: String(row.api_key_prefix || ''),
+    apiKeyUpdatedAt: row.api_key_updated_at ? String(row.api_key_updated_at) : null,
+    updatedAt: String(row.updated_at),
+    updatedBy: String(row.updated_by),
+  };
 }
 
 function parseIsoOrFallback(raw: unknown, fallbackIso: string): string {
@@ -1316,10 +1379,356 @@ app.get(
   })
 );
 
+// ---------------------------------------------------------------------------
+// Router Connection Tool (GL.iNet GL-X3000 5G ↔ Render + Turso)
+// ---------------------------------------------------------------------------
+async function loadOrDefaultRouterConfig(boilerId: string) {
+  const db = getDb();
+  const res = await db.execute({
+    sql: 'SELECT * FROM router_configs WHERE boiler_id = ? LIMIT 1',
+    args: [boilerId],
+  });
+  if (res.rows.length > 0) {
+    return rowToRouterConfig(res.rows[0]);
+  }
+  const nowIso = new Date().toISOString();
+  await db.execute({
+    sql: `INSERT OR IGNORE INTO router_configs
+            (boiler_id, router_model, router_vpn_ip, router_lan_ip, dti_ip, dti_port, dti_unit_id, poll_interval_sec, batch_size, sim_primary, sim_backup, auto_failover, ingest_url_override, updated_at, updated_by)
+          VALUES (?, 'GL.iNet GL-X3000', '10.8.0.1', '192.168.10.1', '192.168.10.21', 502, 1, 10, 60, 'Viettel', 'VNPT', 1, '', ?, 'Hệ thống')`,
+    args: [boilerId, nowIso],
+  });
+  const reloaded = await db.execute({
+    sql: 'SELECT * FROM router_configs WHERE boiler_id = ? LIMIT 1',
+    args: [boilerId],
+  });
+  return rowToRouterConfig(reloaded.rows[0]);
+}
+
+app.get(
+  '/api/router/config',
+  asyncRoute(async (req: Request, res: Response) => {
+    const boilerId = String(req.query.boilerId || 'b-lh01');
+    const db = getDb();
+    const config = await loadOrDefaultRouterConfig(boilerId);
+    const colRes = await db.execute({
+      sql: 'SELECT * FROM collector_status WHERE boiler_id = ? LIMIT 1',
+      args: [boilerId],
+    });
+    const colRow = colRes.rows[0];
+    const baseUrl = getEffectiveBaseUrl(req);
+    const effectiveIngestUrl = config.ingestUrlOverride.trim() || `${baseUrl}/api/ingest`;
+    const effectiveBatchUrl = effectiveIngestUrl.endsWith('/api/ingest')
+      ? `${effectiveIngestUrl}/batch`
+      : `${effectiveIngestUrl.replace(/\/+$/, '')}/api/ingest/batch`;
+
+    res.json({
+      config,
+      collectorStatus: colRow
+        ? {
+            boilerId: String(colRow.boiler_id),
+            lastIngestAt: String(colRow.last_ingest_at),
+            lastBatchSize: Number(colRow.last_batch_size),
+            bufferedReplayed: Number(colRow.buffered_replayed),
+            routerRsrpDbm: colRow.router_rsrp_dbm !== null ? Number(colRow.router_rsrp_dbm) : null,
+            activeSim: String(colRow.active_sim),
+            dtiLatencyMs: colRow.dti_latency_ms !== null ? Number(colRow.dti_latency_ms) : null,
+            firmwareVersion: String(colRow.firmware_version),
+          }
+        : null,
+      envKeyConfigured: Boolean(process.env.INGEST_API_KEY?.trim()),
+      effectiveIngestUrl,
+      effectiveBatchUrl,
+      healthUrl: `${baseUrl}/api/health`,
+      envSnippet: buildRouterEnvSnippet(config, effectiveIngestUrl),
+    });
+  })
+);
+
+app.put(
+  '/api/router/config',
+  requireRole(['ADMIN', 'OPERATOR']),
+  asyncRoute(async (req: AuthedRequest, res: Response) => {
+    const parsed = z
+      .object({
+        boilerId: z.string().min(1).max(40).default('b-lh01'),
+        routerModel: z.string().min(2).max(80),
+        routerVpnIp: z.string().min(1).max(120),
+        routerLanIp: z.string().min(1).max(120),
+        dtiIp: z.string().min(1).max(120),
+        dtiPort: z.number().int().min(1).max(65535),
+        dtiUnitId: z.number().int().min(1).max(247),
+        pollIntervalSec: z.number().int().min(5).max(3600),
+        batchSize: z.number().int().min(1).max(500),
+        simPrimary: z.string().min(1).max(40),
+        simBackup: z.string().max(40),
+        autoFailover: z.boolean(),
+        ingestUrlOverride: z.string().max(300).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Cấu hình router không hợp lệ.' });
+      return;
+    }
+
+    const d = parsed.data;
+    if (!isValidHostOrIp(d.routerVpnIp) || !isValidHostOrIp(d.routerLanIp) || !isValidHostOrIp(d.dtiIp)) {
+      res.status(400).json({ error: 'Địa chỉ IP / hostname của Router hoặc DTI không hợp lệ.' });
+      return;
+    }
+
+    const overrideUrl = (d.ingestUrlOverride || '').trim();
+    if (overrideUrl) {
+      const urlCheck = await validateWebhookUrl(overrideUrl);
+      if (!urlCheck.ok) {
+        res.status(400).json({ error: `URL Ingest không hợp lệ: ${urlCheck.error}` });
+        return;
+      }
+    }
+
+    const db = getDb();
+    await loadOrDefaultRouterConfig(d.boilerId);
+    const nowIso = new Date().toISOString();
+    await db.execute({
+      sql: `UPDATE router_configs
+            SET router_model = ?, router_vpn_ip = ?, router_lan_ip = ?, dti_ip = ?, dti_port = ?, dti_unit_id = ?,
+                poll_interval_sec = ?, batch_size = ?, sim_primary = ?, sim_backup = ?, auto_failover = ?,
+                ingest_url_override = ?, updated_at = ?, updated_by = ?
+            WHERE boiler_id = ?`,
+      args: [
+        d.routerModel.trim(),
+        d.routerVpnIp.trim(),
+        d.routerLanIp.trim(),
+        d.dtiIp.trim(),
+        d.dtiPort,
+        d.dtiUnitId,
+        d.pollIntervalSec,
+        d.batchSize,
+        d.simPrimary.trim(),
+        d.simBackup.trim(),
+        d.autoFailover ? 1 : 0,
+        overrideUrl,
+        nowIso,
+        req.user!.fullName,
+        d.boilerId,
+      ],
+    });
+
+    await db.execute({
+      sql: `UPDATE devices SET model = ?, ip_vpn = ? WHERE boiler_id = ? AND role = 'ROUTER'`,
+      args: [d.routerModel.trim(), d.routerVpnIp.trim(), d.boilerId],
+    });
+    await db.execute({
+      sql: `UPDATE devices SET ip_vpn = ?, protocol = ? WHERE boiler_id = ? AND role = 'DTI'`,
+      args: [d.dtiIp.trim(), `Modbus TCP :${d.dtiPort}`, d.boilerId],
+    });
+
+    await writeAudit(
+      req.user!.fullName,
+      req.user!.role,
+      'UPDATE_ROUTER_CONFIG',
+      `${d.boilerId} · ${d.routerModel}`,
+      `DTI ${d.dtiIp}:${d.dtiPort}, chu kỳ ${d.pollIntervalSec}s, SIM ${d.simPrimary}/${d.simBackup || '—'}`
+    );
+
+    res.json({ ok: true, updatedAt: nowIso });
+  })
+);
+
+app.post(
+  '/api/router/rotate-key',
+  requireRole(['ADMIN']),
+  asyncRoute(async (req: AuthedRequest, res: Response) => {
+    const boilerId = String(req.body?.boilerId || 'b-lh01');
+    await loadOrDefaultRouterConfig(boilerId);
+
+    const { rawKey, keyHash, keyPrefix } = generateIngestApiKey();
+    const nowIso = new Date().toISOString();
+    const db = getDb();
+    await db.execute({
+      sql: `UPDATE router_configs
+            SET api_key_hash = ?, api_key_prefix = ?, api_key_updated_at = ?, updated_at = ?, updated_by = ?
+            WHERE boiler_id = ?`,
+      args: [keyHash, keyPrefix, nowIso, nowIso, req.user!.fullName, boilerId],
+    });
+
+    await writeAudit(
+      req.user!.fullName,
+      req.user!.role,
+      'ROTATE_INGEST_KEY',
+      boilerId,
+      `Tạo mới khóa API kết nối Router (${keyPrefix})`
+    );
+
+    // Return plaintext key strictly once upon generation
+    res.json({
+      ok: true,
+      apiKey: rawKey,
+      apiKeyPrefix: keyPrefix,
+      updatedAt: nowIso,
+    });
+  })
+);
+
+app.post(
+  '/api/router/test-ingest',
+  requireRole(['ADMIN', 'OPERATOR']),
+  asyncRoute(async (req: AuthedRequest, res: Response) => {
+    const parsed = z
+      .object({
+        boilerId: z.string().min(1).max(40).default('b-lh01'),
+        dryRun: z.boolean().default(true),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Tham số kiểm tra không hợp lệ.' });
+      return;
+    }
+
+    const startMs = Date.now();
+    const db = getDb();
+    const config = await loadOrDefaultRouterConfig(parsed.data.boilerId);
+    const boilerRes = await db.execute({
+      sql: 'SELECT id, code FROM boilers WHERE id = ? LIMIT 1',
+      args: [parsed.data.boilerId],
+    });
+    if (boilerRes.rows.length === 0) {
+      res.status(404).json({ error: 'Không tìm thấy mã lò hơi.' });
+      return;
+    }
+
+    const envKeyActive = Boolean(process.env.INGEST_API_KEY?.trim());
+    const keyActive = envKeyActive || config.apiKeyConfigured;
+    const nowIso = new Date().toISOString();
+
+    if (!parsed.data.dryRun) {
+      // Push one realistic test sample through the exact telemetry/alert pipeline
+      const sample = {
+        boilerId: parsed.data.boilerId,
+        o2Pct: 3.35,
+        coPpm: 26.4,
+        noxPpm: 52.8,
+        so2Ppm: 4.1,
+        flueTempC: 161.2,
+        efficiencyPct: 92.5,
+        loadPct: 72.0,
+        fuelServoPct: 66.2,
+        airServoPct: 69.5,
+      };
+      await db.execute({
+        sql: `INSERT OR IGNORE INTO telemetry (boiler_id, ts, o2_pct, co_ppm, nox_ppm, so2_ppm, flue_temp_c, efficiency_pct, load_pct, fuel_servo_pct, air_servo_pct)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        args: [
+          sample.boilerId, nowIso, sample.o2Pct, sample.coPpm, sample.noxPpm,
+          sample.so2Ppm, sample.flueTempC, sample.efficiencyPct, sample.loadPct,
+          sample.fuelServoPct, sample.airServoPct,
+        ],
+      });
+      await db.execute({
+        sql: `INSERT INTO collector_status (boiler_id, last_ingest_at, last_batch_size, buffered_replayed, router_rsrp_dbm, active_sim, dti_latency_ms, firmware_version)
+              VALUES (?, ?, 1, 0, -76, ?, 17, 'web-test-tool')
+              ON CONFLICT(boiler_id) DO UPDATE SET
+                last_ingest_at = excluded.last_ingest_at,
+                last_batch_size = 1,
+                router_rsrp_dbm = -76,
+                dti_latency_ms = 17,
+                firmware_version = 'web-test-tool'`,
+        args: [sample.boilerId, nowIso, config.simPrimary || 'SIM1'],
+      });
+      await db.execute({
+        sql: `UPDATE boilers SET online = 1, dti_connected = 1, router_5g_connected = 1, last_updated_at = ? WHERE id = ?`,
+        args: [nowIso, sample.boilerId],
+      });
+      await db.execute({
+        sql: `UPDATE devices SET last_seen_at = ?, status = 'ONLINE' WHERE boiler_id = ?`,
+        args: [nowIso, sample.boilerId],
+      });
+      await closeRecoveredAlerts(sample.boilerId, 'DTI_DISCONNECT', 'DTI / 5G', nowIso);
+      await writeAudit(req.user!.fullName, req.user!.role, 'TEST_ROUTER_INGEST', sample.boilerId, 'Gửi 1 mẫu kiểm tra đường truyền Router → Turso');
+    }
+
+    const latencyMs = Date.now() - startMs;
+    res.json({
+      ok: true,
+      dryRun: parsed.data.dryRun,
+      latencyMs,
+      dbReady: true,
+      keyActive,
+      keySource: config.apiKeyConfigured ? 'DB_KEY' : envKeyActive ? 'ENV_KEY' : 'NONE',
+      checkedAt: nowIso,
+      message: parsed.data.dryRun
+        ? keyActive
+          ? 'Đường truyền API Ingest & database sẵn sàng nhận gói tin từ GL.iNet GL-X3000.'
+          : 'Database sẵn sàng, nhưng bạn cần tạo khóa API (hoặc đặt biến INGEST_API_KEY) trước khi nối Router thật.'
+        : 'Đã ghi nhận 1 mẫu thử vào database và cập nhật trạng thái Router sang Online.',
+    });
+  })
+);
+
+app.post(
+  '/api/router/probe-url',
+  requireRole(['ADMIN', 'OPERATOR']),
+  asyncRoute(async (req: AuthedRequest, res: Response) => {
+    const parsed = z.object({ url: z.string().min(5).max(300) }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Vui lòng nhập URL kiểm tra hợp lệ.' });
+      return;
+    }
+
+    const check = await validateWebhookUrl(parsed.data.url.trim());
+    if (!check.ok || !check.url) {
+      res.status(400).json({ error: check.error || 'URL không được phép kiểm tra.' });
+      return;
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    const startMs = Date.now();
+    try {
+      const response = await fetch(check.url.toString(), {
+        method: 'GET',
+        signal: controller.signal,
+      });
+      const latencyMs = Date.now() - startMs;
+      res.json({
+        ok: response.ok,
+        status: response.status,
+        latencyMs,
+        message: response.ok
+          ? `Kết nối thành công tới gateway (HTTP ${response.status} · ${latencyMs} ms).`
+          : `Gateway phản hồi HTTP ${response.status} (${latencyMs} ms).`,
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.name === 'AbortError'
+          ? 'Hết thời gian chờ phản hồi (5 giây).'
+          : 'Không thể kết nối tới URL gateway.';
+      res.status(502).json({ ok: false, error: msg });
+    } finally {
+      clearTimeout(timeout);
+    }
+  })
+);
+
+app.get(
+  '/api/router/collector-script',
+  asyncRoute(async (req: Request, res: Response) => {
+    const boilerId = String(req.query.boilerId || 'b-lh01');
+    const config = await loadOrDefaultRouterConfig(boilerId);
+    const baseUrl = getEffectiveBaseUrl(req);
+    const effectiveIngestUrl = config.ingestUrlOverride.trim() || `${baseUrl}/api/ingest`;
+    const script = buildCollectorScript(config, effectiveIngestUrl);
+
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="glx3000-collector.mjs"');
+    res.send(script);
+  })
+);
+
 app.post(
   '/api/ingest',
   asyncRoute(async (req: Request, res: Response) => {
-    if (!verifyIngestKey(req, res)) return;
+    if (!(await verifyIngestKey(req, res))) return;
 
     const parsed = telemetryIngestSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -1428,7 +1837,7 @@ app.post(
 app.post(
   '/api/ingest/batch',
   asyncRoute(async (req: Request, res: Response) => {
-    if (!verifyIngestKey(req, res)) return;
+    if (!(await verifyIngestKey(req, res))) return;
 
     const parsed = z
       .object({
@@ -1558,6 +1967,10 @@ app.post(
 
 // Centralized error handler (avoids leaking internal stack traces)
 app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  if (err instanceof SyntaxError && 'body' in err) {
+    res.status(400).json({ error: 'Dữ liệu JSON gửi lên không hợp lệ.' });
+    return;
+  }
   console.error('Unhandled API error:', err instanceof Error ? err.message : err);
   if (res.headersSent) return;
   res.status(500).json({ error: 'Đã xảy ra lỗi máy chủ nội bộ. Vui lòng thử lại sau.' });

@@ -203,6 +203,48 @@ export interface SystemInfo {
   simulatorRunning: boolean;
 }
 
+export interface RouterConfig {
+  boilerId: string;
+  routerModel: string;
+  routerVpnIp: string;
+  routerLanIp: string;
+  dtiIp: string;
+  dtiPort: number;
+  dtiUnitId: number;
+  pollIntervalSec: number;
+  batchSize: number;
+  simPrimary: string;
+  simBackup: string;
+  autoFailover: boolean;
+  ingestUrlOverride: string;
+  apiKeyConfigured: boolean;
+  apiKeyPrefix: string;
+  apiKeyUpdatedAt: string | null;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface CollectorStatusItem {
+  boilerId: string;
+  lastIngestAt: string;
+  lastBatchSize: number;
+  bufferedReplayed: number;
+  routerRsrpDbm: number | null;
+  activeSim: string;
+  dtiLatencyMs: number | null;
+  firmwareVersion: string;
+}
+
+export interface RouterConfigResponse {
+  config: RouterConfig;
+  collectorStatus: CollectorStatusItem | null;
+  envKeyConfigured: boolean;
+  effectiveIngestUrl: string;
+  effectiveBatchUrl: string;
+  healthUrl: string;
+  envSnippet: string;
+}
+
 export type NavSection =
   | 'overview'
   | 'live'

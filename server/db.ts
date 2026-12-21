@@ -254,6 +254,28 @@ export async function initDatabase(): Promise<void> {
       FOREIGN KEY (boiler_id) REFERENCES boilers(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS router_configs (
+      boiler_id TEXT PRIMARY KEY,
+      router_model TEXT NOT NULL DEFAULT 'GL.iNet GL-X3000',
+      router_vpn_ip TEXT NOT NULL DEFAULT '10.8.0.1',
+      router_lan_ip TEXT NOT NULL DEFAULT '192.168.10.1',
+      dti_ip TEXT NOT NULL DEFAULT '192.168.10.21',
+      dti_port INTEGER NOT NULL DEFAULT 502,
+      dti_unit_id INTEGER NOT NULL DEFAULT 1,
+      poll_interval_sec INTEGER NOT NULL DEFAULT 10,
+      batch_size INTEGER NOT NULL DEFAULT 60,
+      sim_primary TEXT NOT NULL DEFAULT 'Viettel',
+      sim_backup TEXT NOT NULL DEFAULT 'VNPT',
+      auto_failover INTEGER NOT NULL DEFAULT 1,
+      ingest_url_override TEXT NOT NULL DEFAULT '',
+      api_key_hash TEXT NOT NULL DEFAULT '',
+      api_key_prefix TEXT NOT NULL DEFAULT '',
+      api_key_updated_at TEXT,
+      updated_at TEXT NOT NULL,
+      updated_by TEXT NOT NULL,
+      FOREIGN KEY (boiler_id) REFERENCES boilers(id) ON DELETE CASCADE
+    );
+
     CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
   `);
 
@@ -292,6 +314,14 @@ export async function initDatabase(): Promise<void> {
       });
     }
   }
+
+  // Ensure default GL.iNet GL-X3000 router config exists for primary boiler
+  await db.execute({
+    sql: `INSERT OR IGNORE INTO router_configs
+            (boiler_id, router_model, router_vpn_ip, router_lan_ip, dti_ip, dti_port, dti_unit_id, poll_interval_sec, batch_size, sim_primary, sim_backup, auto_failover, ingest_url_override, updated_at, updated_by)
+          VALUES ('b-lh01', 'GL.iNet GL-X3000', '10.8.0.1', '192.168.10.1', '192.168.10.21', 502, 1, 10, 60, 'Viettel', 'VNPT', 1, '', ?, 'Hệ thống')`,
+    args: [new Date().toISOString()],
+  });
 
   // Ensure initial hourly rollup exists so reports/history can leverage it immediately
   await rollupHourlyTelemetry();

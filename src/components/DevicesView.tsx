@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Plus, Wrench, Wifi, WifiOff, AlertCircle } from 'lucide-react';
 import { apiFetch, formatDateTimeVN, formatDateVN } from '../lib/api';
+import { RouterConnectTool } from './RouterConnectTool';
 import type { BoilerSummary, DeviceItem, MaintenanceLogItem, SensorCellItem, UserItem } from '../lib/types';
 
 interface DevicesViewProps {
@@ -146,6 +147,15 @@ export function DevicesView({
           </table>
         </div>
       </section>
+
+      {/* GL.iNet GL-X3000 Router Connection Tool */}
+      <RouterConnectTool
+        boilerId={boilerId}
+        currentUser={currentUser}
+        token={token}
+        onRefreshDevices={onRefresh}
+        onRequireAuth={onRequireAuth}
+      />
 
       {/* EGA EVO Sensor Cells Schedule */}
       <section className="overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#131C26]">
