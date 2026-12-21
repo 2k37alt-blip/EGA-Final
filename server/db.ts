@@ -34,8 +34,25 @@ export function getDb(): Client {
   return clientInstance;
 }
 
+export async function closeDb(): Promise<void> {
+  if (!clientInstance) return;
+  try {
+    clientInstance.close();
+  } catch (err) {
+    console.error('Error closing database client:', err instanceof Error ? err.message : err);
+  } finally {
+    clientInstance = null;
+  }
+}
+
 export async function initDatabase(): Promise<void> {
   const db = getDb();
+
+  try {
+    await db.execute('PRAGMA foreign_keys = ON');
+  } catch {
+    // Some remote libSQL configurations manage PRAGMAs automatically
+  }
 
   await db.executeMultiple(`
     CREATE TABLE IF NOT EXISTS boilers (
@@ -190,7 +207,66 @@ export async function initDatabase(): Promise<void> {
       detail TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS alert_deliveries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      alert_id INTEGER NOT NULL,
+      webhook_id TEXT NOT NULL,
+      channel TEXT NOT NULL,
+      status TEXT NOT NULL,
+      http_status INTEGER,
+      error_message TEXT NOT NULL DEFAULT '',
+      sent_at TEXT NOT NULL,
+      FOREIGN KEY (alert_id) REFERENCES alerts(id) ON DELETE CASCADE,
+      FOREIGN KEY (webhook_id) REFERENCES webhook_configs(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_alert_deliveries_sent ON alert_deliveries(sent_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_alert_deliveries_dedup ON alert_deliveries(alert_id, webhook_id, sent_at DESC);
+
+    CREATE TABLE IF NOT EXISTS telemetry_hourly (
+      boiler_id TEXT NOT NULL,
+      bucket_ts TEXT NOT NULL,
+      samples INTEGER NOT NULL,
+      o2_avg REAL NOT NULL,
+      co_avg REAL NOT NULL,
+      co_max REAL NOT NULL,
+      nox_avg REAL NOT NULL,
+      nox_max REAL NOT NULL,
+      so2_avg REAL NOT NULL,
+      so2_max REAL NOT NULL,
+      temp_avg REAL NOT NULL,
+      temp_max REAL NOT NULL,
+      eff_avg REAL NOT NULL,
+      load_avg REAL NOT NULL,
+      PRIMARY KEY (boiler_id, bucket_ts)
+    );
+    CREATE INDEX IF NOT EXISTS idx_telemetry_hourly_ts ON telemetry_hourly(boiler_id, bucket_ts);
+
+    CREATE TABLE IF NOT EXISTS collector_status (
+      boiler_id TEXT PRIMARY KEY,
+      last_ingest_at TEXT NOT NULL,
+      last_batch_size INTEGER NOT NULL DEFAULT 1,
+      buffered_replayed INTEGER NOT NULL DEFAULT 0,
+      router_rsrp_dbm REAL,
+      active_sim TEXT NOT NULL DEFAULT 'SIM1',
+      dti_latency_ms REAL,
+      firmware_version TEXT NOT NULL DEFAULT '',
+      FOREIGN KEY (boiler_id) REFERENCES boilers(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
   `);
+
+  // Safe idempotent migration: remove any duplicate (boiler_id, ts) telemetry rows before enforcing uniqueness
+  await db.execute(
+    `DELETE FROM telemetry
+     WHERE id NOT IN (
+       SELECT MIN(id) FROM telemetry GROUP BY boiler_id, ts
+     )`
+  );
+  await db.execute(
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_telemetry_boiler_ts_unique ON telemetry(boiler_id, ts)`
+  );
 
   const countRes = await db.execute('SELECT COUNT(*) AS cnt FROM boilers');
   const existingBoilers = Number(countRes.rows[0]?.cnt ?? 0);
@@ -216,6 +292,71 @@ export async function initDatabase(): Promise<void> {
       });
     }
   }
+
+  // Ensure initial hourly rollup exists so reports/history can leverage it immediately
+  await rollupHourlyTelemetry();
+}
+
+export async function cleanupExpiredSessions(): Promise<number> {
+  const db = getDb();
+  const res = await db.execute({
+    sql: 'DELETE FROM sessions WHERE expires_at < ?',
+    args: [new Date().toISOString()],
+  });
+  return Number(res.rowsAffected ?? 0);
+}
+
+export async function rollupHourlyTelemetry(lookbackHours = 24 * 8): Promise<number> {
+  const db = getDb();
+  const sinceIso = new Date(Date.now() - lookbackHours * 3600_000).toISOString();
+  const res = await db.execute({
+    sql: `INSERT OR REPLACE INTO telemetry_hourly
+            (boiler_id, bucket_ts, samples, o2_avg, co_avg, co_max, nox_avg, nox_max, so2_avg, so2_max, temp_avg, temp_max, eff_avg, load_avg)
+          SELECT
+            boiler_id,
+            strftime('%Y-%m-%dT%H:00:00.000Z', ts) AS bucket_ts,
+            COUNT(*) AS samples,
+            ROUND(AVG(o2_pct), 2) AS o2_avg,
+            ROUND(AVG(co_ppm), 2) AS co_avg,
+            ROUND(MAX(co_ppm), 2) AS co_max,
+            ROUND(AVG(nox_ppm), 2) AS nox_avg,
+            ROUND(MAX(nox_ppm), 2) AS nox_max,
+            ROUND(AVG(so2_ppm), 2) AS so2_avg,
+            ROUND(MAX(so2_ppm), 2) AS so2_max,
+            ROUND(AVG(flue_temp_c), 2) AS temp_avg,
+            ROUND(MAX(flue_temp_c), 2) AS temp_max,
+            ROUND(AVG(efficiency_pct), 2) AS eff_avg,
+            ROUND(AVG(load_pct), 2) AS load_avg
+          FROM telemetry
+          WHERE ts >= ?
+          GROUP BY boiler_id, strftime('%Y-%m-%dT%H:00:00.000Z', ts)`,
+    args: [sinceIso],
+  });
+  return Number(res.rowsAffected ?? 0);
+}
+
+export async function pruneOldTelemetry(retentionDays?: number): Promise<{ deletedTelemetry: number; deletedDeliveries: number }> {
+  const rawDays = retentionDays ?? Number(process.env.RETENTION_DAYS || 90);
+  const days = Number.isFinite(rawDays) && rawDays >= 7 ? Math.floor(rawDays) : 90;
+  const cutoffIso = new Date(Date.now() - days * 86400_000).toISOString();
+  const db = getDb();
+
+  // Roll up before deleting raw rows so hourly history stays preserved
+  await rollupHourlyTelemetry(days * 24 + 48);
+
+  const telRes = await db.execute({
+    sql: 'DELETE FROM telemetry WHERE ts < ?',
+    args: [cutoffIso],
+  });
+  const delRes = await db.execute({
+    sql: 'DELETE FROM alert_deliveries WHERE sent_at < ?',
+    args: [cutoffIso],
+  });
+
+  return {
+    deletedTelemetry: Number(telRes.rowsAffected ?? 0),
+    deletedDeliveries: Number(delRes.rowsAffected ?? 0),
+  };
 }
 
 function pseudoNoise(seed: number): number {
@@ -418,7 +559,7 @@ async function seedInitialData(db: Client): Promise<void> {
 
   // Audit logs
   const audits = [
-    ['Nguyễn Minh Tuấn', 'ADMIN', 'UPDATE_THRESHOLD', 'LH-03', 'Điều chỉnh ngưỡng cảnh báo NOx từ 100 lên 105 ppm theo QCVN vận hành', iso(-86400_000 * 3)],
+    ['Nguyễn Minh Tuấn', 'ADMIN', 'UPDATE_THRESHOLD', 'LH-01', 'Điều chỉnh ngưỡng cảnh báo NOx theo QCVN vận hành', iso(-86400_000 * 3)],
     ['Trần Văn Hùng', 'OPERATOR', 'ACK_ALERT', 'LH-01 · CO', 'Xác nhận cảnh báo CO 86.2 ppm và ghi chú tinh chỉnh Servo gió', iso(-4800_000)],
     ['Nguyễn Minh Tuấn', 'ADMIN', 'ADD_CALIBRATION', 'EGA-EVO-4401', 'Lưu biên bản hiệu chuẩn khí chuẩn HC-2026-1010', iso(-86400_000 * 7)],
   ];

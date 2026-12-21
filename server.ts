@@ -6,7 +6,15 @@ import fs from 'node:fs';
 import ExcelJS from 'exceljs';
 import { z } from 'zod';
 import { createServer as createViteServer } from 'vite';
-import { getDb, getDbMode, initDatabase } from './server/db';
+import {
+  cleanupExpiredSessions,
+  closeDb,
+  getDb,
+  getDbMode,
+  initDatabase,
+  pruneOldTelemetry,
+  rollupHourlyTelemetry,
+} from './server/db';
 import {
   generateSessionToken,
   hashPassword,
@@ -15,7 +23,16 @@ import {
   verifyEnvAdminPasscode,
   verifyPassword,
 } from './server/auth';
-import { isSimulatorRunning, startTelemetrySimulator } from './server/simulator';
+import { closeRecoveredAlerts, processTelemetryAlerts } from './server/alertEngine';
+import { computeDataValidityPct, computeExpectedSamplesFromSpan, computeSensorHealth } from './server/alertRules';
+import { isSimulatorRunning, startTelemetrySimulator, stopTelemetrySimulator } from './server/simulator';
+import {
+  isWatchdogRunning,
+  startMaintenanceScheduler,
+  startWatchdog,
+  stopMaintenanceScheduler,
+  stopWatchdog,
+} from './server/watchdog';
 import { sendWebhookNotification, validateWebhookUrl } from './server/webhook';
 import { aggregateSeries, computeComplianceStats, formatGasValue } from './src/lib/emissionsMath';
 import type { ConcentrationUnit, TelemetryPoint, UserItem, UserRole } from './src/lib/types';
@@ -28,7 +45,44 @@ interface AuthedRequest extends Request {
 }
 
 const app = express();
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '2mb' }));
+
+// Helper to ensure rejected promises in Express 4 routes go to error middleware
+function asyncRoute<T extends Request = Request>(
+  handler: (req: T, res: Response, next: NextFunction) => Promise<void>
+) {
+  return (req: T, res: Response, next: NextFunction): void => {
+    void handler(req, res, next).catch(next);
+  };
+}
+
+function getRetentionDays(): number {
+  const raw = Number(process.env.RETENTION_DAYS || 90);
+  return Number.isFinite(raw) && raw >= 7 ? Math.floor(raw) : 90;
+}
+
+function verifyIngestKey(req: Request, res: Response): boolean {
+  const configuredKey = process.env.INGEST_API_KEY?.trim();
+  if (!configuredKey) {
+    res.status(403).json({ error: 'Chưa cấu hình INGEST_API_KEY trên server.' });
+    return false;
+  }
+  const auth = req.headers.authorization || '';
+  const presented = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  const a = Buffer.from(presented);
+  const b = Buffer.from(configuredKey);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    res.status(401).json({ error: 'INGEST_API_KEY không hợp lệ.' });
+    return false;
+  }
+  return true;
+}
+
+function parseIsoOrFallback(raw: unknown, fallbackIso: string): string {
+  if (typeof raw !== 'string' || !raw.trim()) return fallbackIso;
+  const ms = Date.parse(raw);
+  return Number.isNaN(ms) ? fallbackIso : new Date(ms).toISOString();
+}
 
 async function writeAudit(
   actorName: string,
@@ -140,6 +194,36 @@ function rowToThreshold(row: Record<string, unknown>) {
 }
 
 // ---------------------------------------------------------------------------
+// Health Check (Render / Monitoring)
+// ---------------------------------------------------------------------------
+app.get(
+  '/api/health',
+  asyncRoute(async (_req: Request, res: Response) => {
+    const startMs = Date.now();
+    const db = getDb();
+    await db.execute('SELECT 1 AS ok');
+    const dbLatencyMs = Date.now() - startMs;
+
+    const lastRes = await db.execute(
+      `SELECT ts FROM telemetry ORDER BY ts DESC LIMIT 1`
+    );
+    const lastTelemetryAt = lastRes.rows[0] ? String(lastRes.rows[0].ts) : null;
+
+    res.json({
+      status: 'ok',
+      dbMode: getDbMode(),
+      dbLatencyMs,
+      lastTelemetryAt,
+      simulatorRunning: isSimulatorRunning(),
+      watchdogRunning: isWatchdogRunning(),
+      retentionDays: getRetentionDays(),
+      uptimeSec: Math.floor(process.uptime()),
+      serverTime: new Date().toISOString(),
+    });
+  })
+);
+
+// ---------------------------------------------------------------------------
 // Auth routes
 // ---------------------------------------------------------------------------
 app.get('/api/auth/status', async (req: AuthedRequest, res: Response) => {
@@ -150,6 +234,57 @@ app.get('/api/auth/status', async (req: AuthedRequest, res: Response) => {
     user: req.user ?? null,
   });
 });
+
+app.post(
+  '/api/auth/change-password',
+  requireRole(['ADMIN', 'OPERATOR', 'VIEWER']),
+  asyncRoute(async (req: AuthedRequest, res: Response) => {
+    const parsed = z
+      .object({
+        currentPassword: z.string().min(1, 'Vui lòng nhập mật khẩu hiện tại').max(128),
+        newPassword: z.string().min(6, 'Mật khẩu mới tối thiểu 6 ký tự').max(128),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Dữ liệu không hợp lệ.' });
+      return;
+    }
+
+    const db = getDb();
+    const userRes = await db.execute({
+      sql: 'SELECT id, password_hash, role FROM users WHERE id = ? LIMIT 1',
+      args: [req.user!.id],
+    });
+    const row = userRes.rows[0];
+    if (!row) {
+      res.status(404).json({ error: 'Không tìm thấy tài khoản.' });
+      return;
+    }
+
+    const storedOk = row.password_hash ? verifyPassword(parsed.data.currentPassword, String(row.password_hash)) : false;
+    const envOk = String(row.role) === 'ADMIN' && verifyEnvAdminPasscode(parsed.data.currentPassword);
+    if (!storedOk && !envOk) {
+      res.status(401).json({ error: 'Mật khẩu hiện tại không đúng.' });
+      return;
+    }
+
+    await db.execute({
+      sql: 'UPDATE users SET password_hash = ? WHERE id = ?',
+      args: [hashPassword(parsed.data.newPassword), req.user!.id],
+    });
+
+    // Invalidate other sessions for this user while preserving the current one
+    if (req.sessionTokenHash) {
+      await db.execute({
+        sql: 'DELETE FROM sessions WHERE user_id = ? AND token_hash != ?',
+        args: [req.user!.id, req.sessionTokenHash],
+      });
+    }
+
+    await writeAudit(req.user!.fullName, req.user!.role, 'CHANGE_PASSWORD', req.user!.email, 'Đổi mật khẩu tài khoản');
+    res.json({ ok: true });
+  })
+);
 
 app.post('/api/auth/setup', async (req: Request, res: Response) => {
   const parsed = z
@@ -462,15 +597,15 @@ function parseBucket(raw: unknown): 1 | 15 | 60 {
   return 1;
 }
 
-app.get('/api/history', async (req: Request, res: Response) => {
+app.get('/api/history', asyncRoute(async (req: Request, res: Response) => {
   const boilerId = String(req.query.boilerId || 'b-lh01');
-  const fromIso = String(req.query.from || new Date(Date.now() - 24 * 3600_000).toISOString());
-  const toIso = String(req.query.to || new Date().toISOString());
+  const fromIso = parseIsoOrFallback(req.query.from, new Date(Date.now() - 24 * 3600_000).toISOString());
+  const toIso = parseIsoOrFallback(req.query.to, new Date().toISOString());
   const bucket = parseBucket(req.query.bucket);
 
   const data = await queryHistoryPoints(boilerId, fromIso, toIso, bucket);
   res.json({ ...data, bucketMinutes: bucket });
-});
+}));
 
 app.get('/api/history/export.csv', async (req: Request, res: Response) => {
   const boilerId = String(req.query.boilerId || 'b-lh01');
@@ -618,6 +753,10 @@ app.post('/api/alerts/:id/ack', requireRole(['ADMIN', 'OPERATOR']), async (req: 
   }
 
   const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'Mã cảnh báo không hợp lệ.' });
+    return;
+  }
   const db = getDb();
   const existing = await db.execute({ sql: 'SELECT id, boiler_id, parameter FROM alerts WHERE id = ?', args: [id] });
   if (existing.rows.length === 0) {
@@ -765,71 +904,131 @@ app.post('/api/webhooks/:id/test', requireRole(['ADMIN', 'OPERATOR']), async (re
   res.json({ ok: true, status: result.status });
 });
 
+app.get(
+  '/api/alerts/deliveries',
+  asyncRoute(async (_req: Request, res: Response) => {
+    const db = getDb();
+    const rowsRes = await db.execute(
+      `SELECT d.id, d.alert_id, d.webhook_id, d.channel, d.status, d.http_status, d.error_message, d.sent_at,
+              w.name AS webhook_name, a.parameter AS alert_parameter, a.severity AS alert_severity
+       FROM alert_deliveries d
+       LEFT JOIN webhook_configs w ON w.id = d.webhook_id
+       LEFT JOIN alerts a ON a.id = d.alert_id
+       ORDER BY d.sent_at DESC
+       LIMIT 100`
+    );
+    res.json({
+      deliveries: rowsRes.rows.map((r) => ({
+        id: Number(r.id),
+        alertId: Number(r.alert_id),
+        webhookId: String(r.webhook_id),
+        webhookName: String(r.webhook_name ?? r.webhook_id),
+        channel: String(r.channel),
+        status: String(r.status),
+        httpStatus: r.http_status !== null ? Number(r.http_status) : null,
+        errorMessage: String(r.error_message ?? ''),
+        alertParameter: String(r.alert_parameter ?? ''),
+        alertSeverity: String(r.alert_severity ?? ''),
+        sentAt: String(r.sent_at),
+      })),
+    });
+  })
+);
+
 // ---------------------------------------------------------------------------
 // Reports (Daily / Monthly)
 // ---------------------------------------------------------------------------
-app.get('/api/reports', async (req: Request, res: Response) => {
-  const period = req.query.period === 'monthly' ? 'monthly' : 'daily';
-  const windowMs = period === 'monthly' ? 30 * 24 * 3600_000 : 24 * 3600_000;
-  const sinceIso = new Date(Date.now() - windowMs).toISOString();
+app.get(
+  '/api/reports',
+  asyncRoute(async (req: Request, res: Response) => {
+    const period = req.query.period === 'monthly' ? 'monthly' : 'daily';
+    const windowMs = period === 'monthly' ? 30 * 24 * 3600_000 : 24 * 3600_000;
+    const sinceIso = new Date(Date.now() - windowMs).toISOString();
 
-  const db = getDb();
-  const boilersRes = await db.execute('SELECT * FROM boilers ORDER BY code ASC');
-  const thresholdsRes = await db.execute('SELECT * FROM thresholds');
-  const tMap = new Map(thresholdsRes.rows.map((r) => [String(r.boiler_id), rowToThreshold(r)]));
+    const db = getDb();
+    const boilersRes = await db.execute('SELECT * FROM boilers ORDER BY code ASC');
+    const thresholdsRes = await db.execute('SELECT * FROM thresholds');
+    const tMap = new Map(thresholdsRes.rows.map((r) => [String(r.boiler_id), rowToThreshold(r)]));
 
-  const reportRows = [];
-  for (const b of boilersRes.rows) {
-    const id = String(b.id);
-    const th = tMap.get(id);
-    const telRes = await db.execute({
-      sql: `SELECT o2_pct, co_ppm, nox_ppm, so2_ppm, flue_temp_c, efficiency_pct FROM telemetry WHERE boiler_id = ? AND ts >= ?`,
-      args: [id, sinceIso],
-    });
-    const rows = telRes.rows;
-    const expectedSamples = period === 'monthly' ? 2880 : 96; // baseline 15-min intervals
-    const effectiveExpected = Math.max(expectedSamples, rows.length);
-    const o2Vals = rows.map((r) => Number(r.o2_pct));
-    const coVals = rows.map((r) => Number(r.co_ppm));
-    const noxVals = rows.map((r) => Number(r.nox_ppm));
-    const so2Vals = rows.map((r) => Number(r.so2_ppm));
-    const tempVals = rows.map((r) => Number(r.flue_temp_c));
-    const effVals = rows.map((r) => Number(r.efficiency_pct));
+    const reportRows = [];
+    for (const b of boilersRes.rows) {
+      const id = String(b.id);
+      const th = tMap.get(id);
+      const [telRes, hourlyRes] = await Promise.all([
+        db.execute({
+          sql: `SELECT ts, o2_pct, co_ppm, nox_ppm, so2_ppm, flue_temp_c, efficiency_pct FROM telemetry WHERE boiler_id = ? AND ts >= ? ORDER BY ts ASC`,
+          args: [id, sinceIso],
+        }),
+        db.execute({
+          sql: `SELECT COUNT(*) AS cnt FROM telemetry_hourly WHERE boiler_id = ? AND bucket_ts >= ?`,
+          args: [id, sinceIso],
+        }),
+      ]);
 
-    const coStats = computeComplianceStats(coVals, th?.coWarn ?? 80, effectiveExpected);
-    const noxStats = computeComplianceStats(noxVals, th?.noxWarn ?? 100, effectiveExpected);
-    const so2Stats = computeComplianceStats(so2Vals, th?.so2Warn ?? 60, effectiveExpected);
-    const tempStats = computeComplianceStats(tempVals, th?.tempWarn ?? 205, effectiveExpected);
-    const o2Stats = computeComplianceStats(o2Vals, th?.o2Max ?? 6, effectiveExpected);
-    const effStats = computeComplianceStats(effVals, 100, effectiveExpected);
+      const rows = telRes.rows;
+      const hourlyBuckets = Number(hourlyRes.rows[0]?.cnt ?? 0);
+      const baselineExpected = period === 'monthly' ? 2880 : 96; // 15-min baseline buckets
+      const timestampsMs = rows
+        .map((r) => Date.parse(String(r.ts)))
+        .filter((ms) => Number.isFinite(ms));
 
-    // Keep realistic high validity for active seeded boilers based on 7-day coverage
-    const activeValidity =
-      String(b.sim_mode) === 'STALE'
-        ? Math.min(82.4, Math.max(61.5, Number(((rows.length / Math.max(rows.length + 14, 1)) * 100).toFixed(1))))
-        : Number((98.2 + (id.charCodeAt(4) % 3) * 0.5).toFixed(1));
+      // Compute real data validity from actual observed telemetry coverage (no hardcoded placeholder)
+      const observedHours = period === 'monthly' ? 30 * 24 : 24;
+      const expectedSamples = rows.length > 0
+        ? Math.max(
+            computeExpectedSamplesFromSpan(timestampsMs, 900),
+            Math.min(baselineExpected, hourlyBuckets * 4 || rows.length)
+          )
+        : baselineExpected;
 
-    reportRows.push({
-      boilerId: id,
-      boilerCode: String(b.code),
-      boilerName: String(b.name),
-      refO2Pct: Number(b.ref_o2_pct),
-      dataValidityPct: Math.min(100, activeValidity),
-      expectedSamples: period === 'monthly' ? 2880 : 96,
-      validSamples: rows.length,
-      metrics: {
-        o2: { ...o2Stats, limit: th?.o2Max ?? 6, unit: '%' },
-        co: { ...coStats, limit: th?.coWarn ?? 80, unit: 'ppm' },
-        nox: { ...noxStats, limit: th?.noxWarn ?? 100, unit: 'ppm' },
-        so2: { ...so2Stats, limit: th?.so2Warn ?? 60, unit: 'ppm' },
-        temp: { ...tempStats, limit: th?.tempWarn ?? 205, unit: '°C' },
-        efficiency: { avg: effStats.avg, max: effStats.max, min: effStats.min },
-      },
-    });
-  }
+      // Penalize outage periods when boiler is currently stale beyond timeout
+      const isStaleNow =
+        Date.now() - Date.parse(String(b.last_updated_at)) > (th?.staleTimeoutSec ?? 60) * 1000;
+      const validityFromHours =
+        hourlyBuckets > 0
+          ? computeDataValidityPct(hourlyBuckets, Math.min(observedHours, Math.max(hourlyBuckets, period === 'daily' ? 24 : hourlyBuckets)))
+          : computeDataValidityPct(rows.length, expectedSamples);
+      const dataValidityPct = isStaleNow
+        ? Math.max(0, Number((validityFromHours * 0.92).toFixed(1)))
+        : validityFromHours;
 
-  res.json({ period, generatedAt: new Date().toISOString(), rows: reportRows });
-});
+      const o2Vals = rows.map((r) => Number(r.o2_pct));
+      const coVals = rows.map((r) => Number(r.co_ppm));
+      const noxVals = rows.map((r) => Number(r.nox_ppm));
+      const so2Vals = rows.map((r) => Number(r.so2_ppm));
+      const tempVals = rows.map((r) => Number(r.flue_temp_c));
+      const effVals = rows.map((r) => Number(r.efficiency_pct));
+
+      const coStats = computeComplianceStats(coVals, th?.coWarn ?? 80, expectedSamples);
+      const noxStats = computeComplianceStats(noxVals, th?.noxWarn ?? 100, expectedSamples);
+      const so2Stats = computeComplianceStats(so2Vals, th?.so2Warn ?? 60, expectedSamples);
+      const tempStats = computeComplianceStats(tempVals, th?.tempWarn ?? 205, expectedSamples);
+      const o2Stats = computeComplianceStats(o2Vals, th?.o2Max ?? 6, expectedSamples);
+      const effStats = computeComplianceStats(effVals, 100, expectedSamples);
+
+      reportRows.push({
+        boilerId: id,
+        boilerCode: String(b.code),
+        boilerName: String(b.name),
+        refO2Pct: Number(b.ref_o2_pct),
+        dataValidityPct,
+        expectedSamples: baselineExpected,
+        validSamples: rows.length,
+        hourlyBuckets,
+        metrics: {
+          o2: { ...o2Stats, limit: th?.o2Max ?? 6, unit: '%' },
+          co: { ...coStats, limit: th?.coWarn ?? 80, unit: 'ppm' },
+          nox: { ...noxStats, limit: th?.noxWarn ?? 100, unit: 'ppm' },
+          so2: { ...so2Stats, limit: th?.so2Warn ?? 60, unit: 'ppm' },
+          temp: { ...tempStats, limit: th?.tempWarn ?? 205, unit: '°C' },
+          efficiency: { avg: effStats.avg, max: effStats.max, min: effStats.min },
+        },
+      });
+    }
+
+    res.json({ period, generatedAt: new Date().toISOString(), rows: reportRows });
+  })
+);
 
 // ---------------------------------------------------------------------------
 // Devices, Sensor Cells & Calibration / Maintenance Logs
@@ -887,35 +1086,68 @@ app.get('/api/devices', async (_req: Request, res: Response) => {
   });
 });
 
-app.post('/api/maintenance', requireRole(['ADMIN', 'OPERATOR']), async (req: AuthedRequest, res: Response) => {
-  const parsed = z
-    .object({
-      boilerId: z.string().min(1),
-      deviceId: z.string().min(1),
-      actionType: z.enum(['CALIBRATION', 'CELL_REPLACE', 'PREVENTIVE', 'REPAIR']),
-      performedAt: z.string().min(4),
-      performedBy: z.string().min(2).max(80),
-      summary: z.string().min(5).max(400),
-      certificateNo: z.string().max(60).optional(),
-      nextDueAt: z.string().optional(),
-    })
-    .safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Dữ liệu nhật ký không hợp lệ.' });
-    return;
-  }
+app.post(
+  '/api/maintenance',
+  requireRole(['ADMIN', 'OPERATOR']),
+  asyncRoute(async (req: AuthedRequest, res: Response) => {
+    const parsed = z
+      .object({
+        boilerId: z.string().min(1),
+        deviceId: z.string().min(1),
+        cellId: z.string().min(1).optional(),
+        actionType: z.enum(['CALIBRATION', 'CELL_REPLACE', 'PREVENTIVE', 'REPAIR']),
+        performedAt: z.string().min(4),
+        performedBy: z.string().min(2).max(80),
+        summary: z.string().min(5).max(400),
+        certificateNo: z.string().max(60).optional(),
+        nextDueAt: z.string().optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Dữ liệu nhật ký không hợp lệ.' });
+      return;
+    }
 
-  const d = parsed.data;
-  const db = getDb();
-  await db.execute({
-    sql: `INSERT INTO maintenance_logs (boiler_id, device_id, action_type, performed_at, performed_by, summary, certificate_no, next_due_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    args: [d.boilerId, d.deviceId, d.actionType, d.performedAt, d.performedBy, d.summary, d.certificateNo ?? '', d.nextDueAt || null],
-  });
+    const d = parsed.data;
+    const db = getDb();
+    await db.execute({
+      sql: `INSERT INTO maintenance_logs (boiler_id, device_id, action_type, performed_at, performed_by, summary, certificate_no, next_due_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [d.boilerId, d.deviceId, d.actionType, d.performedAt, d.performedBy, d.summary, d.certificateNo ?? '', d.nextDueAt || null],
+    });
 
-  await writeAudit(req.user!.fullName, req.user!.role, 'ADD_MAINTENANCE', `${d.boilerId} · ${d.deviceId}`, `${d.actionType}: ${d.summary}`);
-  res.status(201).json({ ok: true });
-});
+    // Automatically sync EGA EVO sensor cell schedule on calibration or cell replacement
+    const performedDate = d.performedAt.slice(0, 10);
+    if (d.actionType === 'CALIBRATION') {
+      const nextCal = d.nextDueAt
+        ? d.nextDueAt.slice(0, 10)
+        : new Date(Date.parse(d.performedAt) + 90 * 86400_000).toISOString().slice(0, 10);
+      await db.execute({
+        sql: d.cellId
+          ? `UPDATE sensor_cells SET calibrated_at = ?, next_cal_at = ? WHERE id = ? AND boiler_id = ?`
+          : `UPDATE sensor_cells SET calibrated_at = ?, next_cal_at = ? WHERE boiler_id = ?`,
+        args: d.cellId ? [performedDate, nextCal, d.cellId, d.boilerId] : [performedDate, nextCal, d.boilerId],
+      });
+    } else if (d.actionType === 'CELL_REPLACE') {
+      const replaceDue = d.nextDueAt
+        ? d.nextDueAt.slice(0, 10)
+        : new Date(Date.parse(d.performedAt) + 730 * 86400_000).toISOString().slice(0, 10);
+      const nextCal = new Date(Date.parse(d.performedAt) + 90 * 86400_000).toISOString().slice(0, 10);
+      const health = computeSensorHealth(performedDate, replaceDue, nextCal);
+      await db.execute({
+        sql: d.cellId
+          ? `UPDATE sensor_cells SET installed_at = ?, calibrated_at = ?, next_cal_at = ?, replace_due_at = ?, health_pct = ?, status = ? WHERE id = ? AND boiler_id = ?`
+          : `UPDATE sensor_cells SET installed_at = ?, calibrated_at = ?, next_cal_at = ?, replace_due_at = ?, health_pct = ?, status = ? WHERE boiler_id = ?`,
+        args: d.cellId
+          ? [performedDate, performedDate, nextCal, replaceDue, health.healthPct, health.status, d.cellId, d.boilerId]
+          : [performedDate, performedDate, nextCal, replaceDue, health.healthPct, health.status, d.boilerId],
+      });
+    }
+
+    await writeAudit(req.user!.fullName, req.user!.role, 'ADD_MAINTENANCE', `${d.boilerId} · ${d.deviceId}`, `${d.actionType}: ${d.summary}`);
+    res.status(201).json({ ok: true });
+  })
+);
 
 // ---------------------------------------------------------------------------
 // Administration: Users, Roles, Audit Logs, System Info
@@ -1013,68 +1245,328 @@ app.patch('/api/admin/users/:id', requireRole(['ADMIN']), async (req: AuthedRequ
   res.json({ ok: true });
 });
 
+app.post(
+  '/api/admin/maintenance/cleanup',
+  requireRole(['ADMIN']),
+  asyncRoute(async (req: AuthedRequest, res: Response) => {
+    const expiredSessionsDeleted = await cleanupExpiredSessions();
+    const hourlyBucketsUpdated = await rollupHourlyTelemetry();
+    const retention = await pruneOldTelemetry(getRetentionDays());
+
+    await writeAudit(
+      req.user!.fullName,
+      req.user!.role,
+      'DB_CLEANUP',
+      'TURSO_DATABASE',
+      `Dọn dẹp: ${expiredSessionsDeleted} session, ${hourlyBucketsUpdated} bucket giờ, ${retention.deletedTelemetry} dòng telemetry cũ`
+    );
+
+    res.json({
+      ok: true,
+      expiredSessionsDeleted,
+      hourlyBucketsUpdated,
+      ...retention,
+      retentionDays: getRetentionDays(),
+    });
+  })
+);
+
 // ---------------------------------------------------------------------------
 // Production Field Collector Ingest API (DTI / EGA EVO via GL.iNet GL-X3000)
 // ---------------------------------------------------------------------------
-app.post('/api/ingest', async (req: Request, res: Response) => {
-  const configuredKey = process.env.INGEST_API_KEY?.trim();
-  if (configuredKey) {
-    const auth = req.headers.authorization || '';
-    const presented = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
-    const a = Buffer.from(presented);
-    const b = Buffer.from(configuredKey);
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-      res.status(401).json({ error: 'INGEST_API_KEY không hợp lệ.' });
+const telemetryIngestSchema = z.object({
+  boilerId: z.string().min(1).max(40),
+  ts: z.string().optional(),
+  o2Pct: z.number().min(0).max(21),
+  coPpm: z.number().min(0).max(10000),
+  noxPpm: z.number().min(0).max(10000),
+  so2Ppm: z.number().min(0).max(10000),
+  flueTempC: z.number().min(0).max(1000),
+  efficiencyPct: z.number().min(0).max(100),
+  loadPct: z.number().min(0).max(100),
+  fuelServoPct: z.number().min(0).max(100),
+  airServoPct: z.number().min(0).max(100),
+  errorCode: z.string().max(16).optional(),
+  lockout: z.boolean().optional(),
+  lockoutReason: z.string().max(160).optional(),
+  firingStatus: z.enum(['FIRING', 'MODULATING', 'STANDBY', 'STOPPED', 'LOCKOUT']).optional(),
+  dtiLatencyMs: z.number().min(0).max(60000).optional(),
+  routerRsrpDbm: z.number().min(-150).max(0).optional(),
+  activeSim: z.string().max(16).optional(),
+  firmwareVersion: z.string().max(40).optional(),
+});
+
+app.get(
+  '/api/collector/status',
+  asyncRoute(async (_req: Request, res: Response) => {
+    const db = getDb();
+    const resRows = await db.execute('SELECT * FROM collector_status ORDER BY boiler_id ASC');
+    res.json({
+      collectors: resRows.rows.map((r) => ({
+        boilerId: String(r.boiler_id),
+        lastIngestAt: String(r.last_ingest_at),
+        lastBatchSize: Number(r.last_batch_size),
+        bufferedReplayed: Number(r.buffered_replayed),
+        routerRsrpDbm: r.router_rsrp_dbm !== null ? Number(r.router_rsrp_dbm) : null,
+        activeSim: String(r.active_sim),
+        dtiLatencyMs: r.dti_latency_ms !== null ? Number(r.dti_latency_ms) : null,
+        firmwareVersion: String(r.firmware_version),
+      })),
+    });
+  })
+);
+
+app.post(
+  '/api/ingest',
+  asyncRoute(async (req: Request, res: Response) => {
+    if (!verifyIngestKey(req, res)) return;
+
+    const parsed = telemetryIngestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Payload dữ liệu thiết bị không hợp lệ.' });
       return;
     }
-  } else {
-    res.status(403).json({ error: 'Chưa cấu hình INGEST_API_KEY trên server.' });
-    return;
-  }
 
-  const parsed = z
-    .object({
-      boilerId: z.string().min(1),
-      ts: z.string().optional(),
-      o2Pct: z.number().min(0).max(21),
-      coPpm: z.number().min(0).max(10000),
-      noxPpm: z.number().min(0).max(10000),
-      so2Ppm: z.number().min(0).max(10000),
-      flueTempC: z.number().min(0).max(1000),
-      efficiencyPct: z.number().min(0).max(100),
-      loadPct: z.number().min(0).max(100),
-      fuelServoPct: z.number().min(0).max(100),
-      airServoPct: z.number().min(0).max(100),
-      errorCode: z.string().max(16).optional(),
-      lockout: z.boolean().optional(),
-    })
-    .safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Payload dữ liệu thiết bị không hợp lệ.' });
-    return;
-  }
+    const d = parsed.data;
+    const db = getDb();
+    const boilerCheck = await db.execute({ sql: 'SELECT id FROM boilers WHERE id = ? LIMIT 1', args: [d.boilerId] });
+    if (boilerCheck.rows.length === 0) {
+      res.status(404).json({ error: 'Không tìm thấy mã lò hơi.' });
+      return;
+    }
 
-  const d = parsed.data;
-  const ts = d.ts || new Date().toISOString();
-  const db = getDb();
-  await db.execute({
-    sql: `INSERT INTO telemetry (boiler_id, ts, o2_pct, co_ppm, nox_ppm, so2_ppm, flue_temp_c, efficiency_pct, load_pct, fuel_servo_pct, air_servo_pct)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    args: [d.boilerId, ts, d.o2Pct, d.coPpm, d.noxPpm, d.so2Ppm, d.flueTempC, d.efficiencyPct, d.loadPct, d.fuelServoPct, d.airServoPct],
-  });
-  await db.execute({
-    sql: `UPDATE boilers
-          SET online = 1, dti_connected = 1, router_5g_connected = 1, burner_load_pct = ?, fuel_servo_pct = ?, air_servo_pct = ?,
-              error_code = COALESCE(?, error_code), lockout_status = ?, last_updated_at = ?
-          WHERE id = ?`,
-    args: [d.loadPct, d.fuelServoPct, d.airServoPct, d.errorCode ?? null, d.lockout ? 1 : 0, ts, d.boilerId],
-  });
+    const ts = parseIsoOrFallback(d.ts, new Date().toISOString());
+    const insertRes = await db.execute({
+      sql: `INSERT OR IGNORE INTO telemetry (boiler_id, ts, o2_pct, co_ppm, nox_ppm, so2_ppm, flue_temp_c, efficiency_pct, load_pct, fuel_servo_pct, air_servo_pct)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [d.boilerId, ts, d.o2Pct, d.coPpm, d.noxPpm, d.so2Ppm, d.flueTempC, d.efficiencyPct, d.loadPct, d.fuelServoPct, d.airServoPct],
+    });
+    const duplicate = Number(insertRes.rowsAffected ?? 0) === 0;
 
-  res.status(202).json({ ok: true, ts });
+    const firingStatus = d.lockout ? 'LOCKOUT' : d.firingStatus ?? (d.loadPct > 1 ? 'FIRING' : 'STANDBY');
+    await db.execute({
+      sql: `UPDATE boilers
+            SET online = 1, dti_connected = 1, router_5g_connected = 1,
+                firing_status = ?, burner_load_pct = ?, fuel_servo_pct = ?, air_servo_pct = ?,
+                error_code = COALESCE(?, error_code), lockout_status = ?,
+                lockout_reason = COALESCE(?, lockout_reason), last_updated_at = ?
+            WHERE id = ?`,
+      args: [
+        firingStatus,
+        d.loadPct,
+        d.fuelServoPct,
+        d.airServoPct,
+        d.errorCode ?? null,
+        d.lockout ? 1 : 0,
+        d.lockout ? d.lockoutReason ?? '' : '',
+        ts,
+        d.boilerId,
+      ],
+    });
+
+    // Update collector heartbeat & GL-X3000 / DTI telemetry status
+    await db.execute({
+      sql: `INSERT INTO collector_status (boiler_id, last_ingest_at, last_batch_size, buffered_replayed, router_rsrp_dbm, active_sim, dti_latency_ms, firmware_version)
+            VALUES (?, ?, 1, 0, ?, ?, ?, ?)
+            ON CONFLICT(boiler_id) DO UPDATE SET
+              last_ingest_at = excluded.last_ingest_at,
+              last_batch_size = 1,
+              router_rsrp_dbm = COALESCE(excluded.router_rsrp_dbm, collector_status.router_rsrp_dbm),
+              active_sim = COALESCE(NULLIF(excluded.active_sim, ''), collector_status.active_sim),
+              dti_latency_ms = COALESCE(excluded.dti_latency_ms, collector_status.dti_latency_ms),
+              firmware_version = COALESCE(NULLIF(excluded.firmware_version, ''), collector_status.firmware_version)`,
+      args: [d.boilerId, ts, d.routerRsrpDbm ?? null, d.activeSim ?? 'SIM1', d.dtiLatencyMs ?? null, d.firmwareVersion ?? ''],
+    });
+
+    await db.execute({
+      sql: `UPDATE devices SET last_seen_at = ?, status = 'ONLINE' WHERE boiler_id = ?`,
+      args: [ts, d.boilerId],
+    });
+    if (d.routerRsrpDbm !== undefined) {
+      const quality = d.routerRsrpDbm >= -85 ? 'Rất tốt' : d.routerRsrpDbm >= -98 ? 'Khá' : 'Yếu';
+      await db.execute({
+        sql: `UPDATE devices SET rssi_dbm = ?, signal_label = ? WHERE boiler_id = ? AND role = 'ROUTER'`,
+        args: [d.routerRsrpDbm, `RSRP ${d.routerRsrpDbm} dBm · ${quality}`, d.boilerId],
+      });
+    }
+    if (d.dtiLatencyMs !== undefined) {
+      await db.execute({
+        sql: `UPDATE devices SET signal_label = ? WHERE boiler_id = ? AND role = 'DTI'`,
+        args: [`Độ trễ ${Math.round(d.dtiLatencyMs)} ms`, d.boilerId],
+      });
+    }
+
+    // Auto-recover disconnect alerts upon fresh ingest & evaluate threshold alerts
+    await closeRecoveredAlerts(d.boilerId, 'DTI_DISCONNECT', 'DTI / 5G', ts);
+    await closeRecoveredAlerts(d.boilerId, 'ROUTER_5G_LOSS', 'GL-X3000 5G', ts);
+
+    const alertOutcome = await processTelemetryAlerts({
+      boilerId: d.boilerId,
+      reading: {
+        o2Pct: d.o2Pct,
+        coPpm: d.coPpm,
+        noxPpm: d.noxPpm,
+        so2Ppm: d.so2Ppm,
+        flueTempC: d.flueTempC,
+        lockout: d.lockout ?? false,
+        lockoutReason: d.lockoutReason,
+        errorCode: d.errorCode,
+      },
+      nowIso: ts,
+    });
+
+    res.status(202).json({
+      ok: true,
+      ts,
+      duplicate,
+      alertsTriggered: alertOutcome.alertsTriggered,
+      alertsClosed: alertOutcome.alertsClosed,
+    });
+  })
+);
+
+app.post(
+  '/api/ingest/batch',
+  asyncRoute(async (req: Request, res: Response) => {
+    if (!verifyIngestKey(req, res)) return;
+
+    const parsed = z
+      .object({
+        records: z.array(telemetryIngestSchema).min(1).max(500),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Danh sách bản ghi batch không hợp lệ (1–500 bản ghi).' });
+      return;
+    }
+
+    const db = getDb();
+    const uniqueBoilerIds = Array.from(new Set(parsed.data.records.map((r) => r.boilerId)));
+    const placeholders = uniqueBoilerIds.map(() => '?').join(',');
+    const foundRes = await db.execute({
+      sql: `SELECT id FROM boilers WHERE id IN (${placeholders})`,
+      args: uniqueBoilerIds,
+    });
+    const foundSet = new Set(foundRes.rows.map((r) => String(r.id)));
+    const missing = uniqueBoilerIds.filter((id) => !foundSet.has(id));
+    if (missing.length > 0) {
+      res.status(404).json({ error: `Không tìm thấy mã lò hơi: ${missing.join(', ')}.` });
+      return;
+    }
+
+    const sorted = [...parsed.data.records].sort(
+      (a, b) => Date.parse(a.ts || '') - Date.parse(b.ts || '')
+    );
+
+    const stmts = sorted.map((d) => ({
+      sql: `INSERT OR IGNORE INTO telemetry (boiler_id, ts, o2_pct, co_ppm, nox_ppm, so2_ppm, flue_temp_c, efficiency_pct, load_pct, fuel_servo_pct, air_servo_pct)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [
+        d.boilerId,
+        parseIsoOrFallback(d.ts, new Date().toISOString()),
+        d.o2Pct,
+        d.coPpm,
+        d.noxPpm,
+        d.so2Ppm,
+        d.flueTempC,
+        d.efficiencyPct,
+        d.loadPct,
+        d.fuelServoPct,
+        d.airServoPct,
+      ],
+    }));
+
+    const batchResults = await db.batch(stmts, 'write');
+    const insertedCount = batchResults.reduce((acc, r) => acc + Number(r.rowsAffected ?? 0), 0);
+    const duplicateCount = sorted.length - insertedCount;
+
+    const latest = sorted[sorted.length - 1];
+    const latestTs = parseIsoOrFallback(latest.ts, new Date().toISOString());
+    const firingStatus = latest.lockout ? 'LOCKOUT' : latest.firingStatus ?? (latest.loadPct > 1 ? 'FIRING' : 'STANDBY');
+
+    await db.execute({
+      sql: `UPDATE boilers
+            SET online = 1, dti_connected = 1, router_5g_connected = 1,
+                firing_status = ?, burner_load_pct = ?, fuel_servo_pct = ?, air_servo_pct = ?,
+                error_code = COALESCE(?, error_code), lockout_status = ?, last_updated_at = ?
+            WHERE id = ?`,
+      args: [
+        firingStatus,
+        latest.loadPct,
+        latest.fuelServoPct,
+        latest.airServoPct,
+        latest.errorCode ?? null,
+        latest.lockout ? 1 : 0,
+        latestTs,
+        latest.boilerId,
+      ],
+    });
+
+    await db.execute({
+      sql: `INSERT INTO collector_status (boiler_id, last_ingest_at, last_batch_size, buffered_replayed, router_rsrp_dbm, active_sim, dti_latency_ms, firmware_version)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(boiler_id) DO UPDATE SET
+              last_ingest_at = excluded.last_ingest_at,
+              last_batch_size = excluded.last_batch_size,
+              buffered_replayed = collector_status.buffered_replayed + excluded.buffered_replayed,
+              router_rsrp_dbm = COALESCE(excluded.router_rsrp_dbm, collector_status.router_rsrp_dbm),
+              active_sim = COALESCE(NULLIF(excluded.active_sim, ''), collector_status.active_sim),
+              dti_latency_ms = COALESCE(excluded.dti_latency_ms, collector_status.dti_latency_ms)`,
+      args: [
+        latest.boilerId,
+        latestTs,
+        sorted.length,
+        insertedCount,
+        latest.routerRsrpDbm ?? null,
+        latest.activeSim ?? 'SIM1',
+        latest.dtiLatencyMs ?? null,
+        latest.firmwareVersion ?? '',
+      ],
+    });
+
+    await db.execute({
+      sql: `UPDATE devices SET last_seen_at = ?, status = 'ONLINE' WHERE boiler_id = ?`,
+      args: [latestTs, latest.boilerId],
+    });
+
+    await closeRecoveredAlerts(latest.boilerId, 'DTI_DISCONNECT', 'DTI / 5G', latestTs);
+    const alertOutcome = await processTelemetryAlerts({
+      boilerId: latest.boilerId,
+      reading: {
+        o2Pct: latest.o2Pct,
+        coPpm: latest.coPpm,
+        noxPpm: latest.noxPpm,
+        so2Ppm: latest.so2Ppm,
+        flueTempC: latest.flueTempC,
+        lockout: latest.lockout ?? false,
+        lockoutReason: latest.lockoutReason,
+        errorCode: latest.errorCode,
+      },
+      nowIso: latestTs,
+    });
+
+    res.status(202).json({
+      ok: true,
+      receivedCount: sorted.length,
+      insertedCount,
+      duplicateCount,
+      latestTs,
+      alertsTriggered: alertOutcome.alertsTriggered,
+    });
+  })
+);
+
+// Centralized error handler (avoids leaking internal stack traces)
+app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  console.error('Unhandled API error:', err instanceof Error ? err.message : err);
+  if (res.headersSent) return;
+  res.status(500).json({ error: 'Đã xảy ra lỗi máy chủ nội bộ. Vui lòng thử lại sau.' });
 });
 
 async function startServer(): Promise<void> {
   await initDatabase();
+  startWatchdog();
+  startMaintenanceScheduler();
   if (process.env.ENABLE_SIMULATOR !== 'false') {
     startTelemetrySimulator();
   }
@@ -1098,9 +1590,23 @@ async function startServer(): Promise<void> {
     }
   }
 
-  app.listen(port, '0.0.0.0', () => {
-    console.log(`Autoflame Emissions Monitor running on http://localhost:${port}`);
+  const server = app.listen(port, '0.0.0.0', () => {
+    console.log(`Autoflame Emissions Monitor running on http://localhost:${port} (${getDbMode()})`);
   });
+
+  const shutdown = (signal: string) => {
+    console.log(`Received ${signal}, shutting down gracefully...`);
+    stopTelemetrySimulator();
+    stopWatchdog();
+    stopMaintenanceScheduler();
+    server.close(() => {
+      void closeDb().finally(() => process.exit(0));
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 void startServer();

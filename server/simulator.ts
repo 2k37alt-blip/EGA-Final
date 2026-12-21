@@ -1,5 +1,5 @@
 import { getDb } from './db';
-import { detectFlatline } from '../src/lib/emissionsMath';
+import { processTelemetryAlerts } from './alertEngine';
 
 let timer: ReturnType<typeof setInterval> | null = null;
 let tickCounter = 0;
@@ -15,6 +15,13 @@ export function startTelemetrySimulator(): void {
       console.error('Simulation tick error:', err instanceof Error ? err.message : err);
     });
   }, 5000);
+}
+
+export function stopTelemetrySimulator(): void {
+  if (timer) {
+    clearInterval(timer);
+    timer = null;
+  }
 }
 
 export async function runSimulationTick(): Promise<void> {
@@ -47,7 +54,7 @@ export async function runSimulationTick(): Promise<void> {
     const baseLoad = prev ? Number(prev.load_pct) : 68;
 
     const wave = Math.sin(tickCounter * 0.45 + id.charCodeAt(4));
-    const jitter = (Math.random() - 0.5);
+    const jitter = Math.random() - 0.5;
 
     const loadPct = Number(Math.max(35, Math.min(96, baseLoad + wave * 1.4 + jitter * 1.2)).toFixed(1));
     const o2Pct = Number(Math.max(2.1, Math.min(5.9, baseO2 + jitter * 0.22 + (simMode === 'HIGH_NOX' ? -0.05 : 0))).toFixed(2));
@@ -68,7 +75,7 @@ export async function runSimulationTick(): Promise<void> {
     const airServoPct = Number(Math.max(0, Math.min(100, fuelServoPct + 2.8 + (o2Pct - 3.0) * 1.4)).toFixed(1));
 
     await db.execute({
-      sql: `INSERT INTO telemetry (boiler_id, ts, o2_pct, co_ppm, nox_ppm, so2_ppm, flue_temp_c, efficiency_pct, load_pct, fuel_servo_pct, air_servo_pct)
+      sql: `INSERT OR IGNORE INTO telemetry (boiler_id, ts, o2_pct, co_ppm, nox_ppm, so2_ppm, flue_temp_c, efficiency_pct, load_pct, fuel_servo_pct, air_servo_pct)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       args: [id, nowIso, o2Pct, coPpm, noxPpm, so2Ppm, flueTempC, efficiencyPct, loadPct, fuelServoPct, airServoPct],
     });
@@ -86,22 +93,20 @@ export async function runSimulationTick(): Promise<void> {
       args: [nowIso, id],
     });
 
-    // Periodic check for flatline sensor alert
-    if (tickCounter % 12 === 0 && latestRes.rows.length >= 6) {
-      const coSeries = latestRes.rows.map((r) => Number(r.co_ppm));
-      if (detectFlatline(coSeries, 6, 0.01)) {
-        const existing = await db.execute({
-          sql: `SELECT id FROM alerts WHERE boiler_id = ? AND type = 'FLATLINE' AND parameter = 'CO' AND status IN ('OPEN', 'ACKNOWLEDGED') LIMIT 1`,
-          args: [id],
-        });
-        if (existing.rows.length === 0) {
-          await db.execute({
-            sql: `INSERT INTO alerts (boiler_id, type, severity, parameter, message, value_text, status, created_at)
-                  VALUES (?, 'FLATLINE', 'WARNING', 'CO', 'Giá trị cảm biến CO đứng yên bất thường qua nhiều chu kỳ liên tiếp', ?, 'OPEN', ?)`,
-            args: [id, `${coPpm.toFixed(1)} ppm (Δ=0)`, nowIso],
-          });
-        }
-      }
+    // Run unified alert engine (thresholds, flatline CO, auto-recovery, webhooks)
+    if (tickCounter % 3 === 0 || simMode === 'HIGH_NOX' || simMode === 'FLATLINE_CO') {
+      await processTelemetryAlerts({
+        boilerId: id,
+        reading: {
+          o2Pct,
+          coPpm,
+          noxPpm,
+          so2Ppm,
+          flueTempC,
+          lockout: false,
+        },
+        nowIso,
+      });
     }
   }
 }

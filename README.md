@@ -33,10 +33,11 @@ Sử dụng nút **GitHub** trong AI Studio (hoặc `git push`) để đưa toà
   - `ADMIN_PASSCODE` = `<mật khẩu quản trị ban đầu>` (tùy chọn — nếu để trống, bạn có thể bấm **Thiết lập Admin** ngay trên web lần đầu mở)
   - `INGEST_API_KEY` = `<khóa bí mật cho bộ collector>`
   - `ENABLE_SIMULATOR` = `false` (khi đã nhận dữ liệu thật từ collector qua `POST /api/ingest`)
+  - `RETENTION_DAYS` = `90` (số ngày lưu dữ liệu thô trước khi tự động gộp vào `telemetry_hourly`)
 
 ## Đẩy dữ liệu thật từ hiện trường (GL.iNet GL-X3000 → Render)
 
-Gửi HTTP `POST` tới `https://<your-render-app>.onrender.com/api/ingest` với header:
+Gửi HTTP `POST` tới `https://<your-render-app>.onrender.com/api/ingest` (hoặc `/api/ingest/batch` với `{ "records": [...] }` tối đa 500 bản ghi khi router gửi lại hàng đợi mất sóng 5G) với header:
 
 ```
 Authorization: Bearer <INGEST_API_KEY>
@@ -58,9 +59,14 @@ Payload mẫu:
   "fuelServoPct": 68.2,
   "airServoPct": 71.4,
   "errorCode": "00",
-  "lockout": false
+  "lockout": false,
+  "dtiLatencyMs": 18,
+  "routerRsrpDbm": -78,
+  "activeSim": "SIM1"
 }
 ```
+
+Kiểm tra sức khỏe dịch vụ & độ trễ Turso tại `GET /api/health`.
 
 ## Chạy thử cục bộ
 
